@@ -33,6 +33,14 @@ button{font-family:inherit;}
 .patient-item .nm{font-size:13.5px;font-weight:600;}
 .patient-item .meta{font-size:11.5px;color:var(--gray-2);margin-top:2px;}
 .sidebar-foot{padding:14px 16px;border-top:1px solid var(--line);}
+
+/* ---------- deslizar para borrar ---------- */
+.swipe-wrap{position:relative;overflow:hidden;border-bottom:1px solid var(--line);}
+.swipe-action{position:absolute;top:0;right:0;height:100%;width:84px;background:#B3432A;color:#fff;
+  display:flex;align-items:center;justify-content:center;font-size:12.5px;font-weight:700;cursor:pointer;
+  letter-spacing:.02em;user-select:none;}
+.swipe-content{position:relative;background:var(--paper);touch-action:pan-y;will-change:transform;}
+.swipe-wrap .patient-item, .swipe-wrap .study-row{border-bottom:none;}
 .btn{border:1px solid var(--ink);background:var(--ink);color:#fff;border-radius:6px;padding:9px 14px;
   font-size:13px;font-weight:600;cursor:pointer;width:100%;}
 .btn:hover{opacity:.85;}
@@ -203,7 +211,7 @@ table.rp-table td.out{font-weight:700;}
     <div class="patient-list" id="patientList"></div>
     <div class="sidebar-foot">
       <button class="btn" id="btnNewPatient">+ Nuevo paciente</button>
-      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:8px;">build 2026-06-25-r4</div>
+      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:8px;">build 2026-06-25-r5</div>
     </div>
   </div>
   <div class="main" id="main"></div>
@@ -260,7 +268,11 @@ const SupabaseClient = (()=>{
     const rows = await res.json();
     return rows[0];
   }
-  return { select, insert, update };
+  async function del(table, id){
+    const res = await fetch(`${base}/${table}?id=eq.${id}`, { method:'DELETE', headers });
+    if(!res.ok) throw new Error('Supabase delete '+table+' falló: '+res.status+' '+await res.text());
+  }
+  return { select, insert, update, del };
 })();
 
 /* ---------------- PatientService ---------------- */
@@ -281,7 +293,12 @@ const PatientService = (()=>{
     const items = await SupabaseClient.select('patients', `select=*&id=eq.${id}`);
     return items[0] || null;
   }
-  return { list, create, update, get };
+  async function remove(id){
+    /* La base está configurada con borrado en cascada: al borrar el paciente,
+       sus estudios se eliminan automáticamente también. */
+    await SupabaseClient.del('patients', id);
+  }
+  return { list, create, update, get, remove };
 })();
 
 /* ---------------- StudyService ---------------- */
@@ -314,7 +331,10 @@ const StudyService = (()=>{
     const rows = await SupabaseClient.select('studies', `select=*&id=eq.${id}`);
     return rows[0] ? fromRow(rows[0]) : null;
   }
-  return { listByPatient, create, update, get };
+  async function remove(id){
+    await SupabaseClient.del('studies', id);
+  }
+  return { listByPatient, create, update, get, remove };
 })();
 
 /* ---------------- ReferenceRanges (ASE/EACVI, valores aproximados) ---------------- */
@@ -1295,16 +1315,89 @@ const App = (()=>{
     document.getElementById('btnNewPatient').onclick = createPatientFlow;
   }
 
+  /* Gesto "deslizar para borrar": funciona con touch (celular) y mouse (PC).
+     Desliza hacia la izquierda para revelar el botón rojo "Borrar" detrás del ítem. */
+  function attachSwipeToDelete(wrapEl){
+    const contentEl = wrapEl.querySelector('.swipe-content');
+    const OPEN = -84;
+    let startX=0, startY=0, base=0, current=0, dragging=false, horizontal=null;
+
+    function start(e){
+      const pt = e.touches ? e.touches[0] : e;
+      startX = pt.clientX; startY = pt.clientY; dragging = true; horizontal = null;
+      base = wrapEl.dataset.open==='1' ? OPEN : 0;
+      contentEl.style.transition = 'none';
+    }
+    function move(e){
+      if(!dragging) return;
+      const pt = e.touches ? e.touches[0] : e;
+      const dx = pt.clientX - startX, dy = pt.clientY - startY;
+      if(horizontal===null && (Math.abs(dx)>8 || Math.abs(dy)>8)) horizontal = Math.abs(dx) > Math.abs(dy);
+      if(horizontal===false) return; // dejar que la lista scrollee vertical normalmente
+      if(horizontal===true && e.cancelable) e.preventDefault();
+      current = Math.min(0, Math.max(OPEN, base+dx));
+      contentEl.style.transform = `translateX(${current}px)`;
+    }
+    function end(){
+      if(!dragging) return;
+      dragging = false;
+      contentEl.style.transition = 'transform .18s ease';
+      if(horizontal===true){
+        const openNow = current < OPEN/2;
+        contentEl.style.transform = `translateX(${openNow?OPEN:0}px)`;
+        wrapEl.dataset.open = openNow ? '1' : '0';
+      }
+    }
+    contentEl.addEventListener('touchstart', start, {passive:true});
+    contentEl.addEventListener('touchmove', move, {passive:false});
+    contentEl.addEventListener('touchend', end);
+    contentEl.addEventListener('mousedown', start);
+    contentEl.addEventListener('mousemove', move);
+    contentEl.addEventListener('mouseup', end);
+    contentEl.addEventListener('mouseleave', ()=>{ if(dragging) end(); });
+    /* si ya está abierto (mostrando "Borrar") y tocan el contenido, el primer toque
+       solo lo cierra, no navega — evita aperturas accidentales del paciente/estudio */
+    contentEl.addEventListener('click', (e)=>{
+      if(wrapEl.dataset.open==='1'){
+        e.preventDefault(); e.stopPropagation();
+        contentEl.style.transition = 'transform .18s ease';
+        contentEl.style.transform = 'translateX(0)';
+        wrapEl.dataset.open = '0';
+      }
+    }, true);
+  }
+
   function renderPatientList(){
     const q = (document.getElementById('patientSearch').value||'').toLowerCase();
     const box = document.getElementById('patientList');
     const filtered = patients.filter(p=> !q || (p.nombre||'').toLowerCase().includes(q) || (p.documento||'').toLowerCase().includes(q));
     box.innerHTML = filtered.map(p=>`
-      <div class="patient-item${p.id===currentPatientId?' active':''}" data-id="${p.id}">
-        <div class="nm">${p.nombre||'(sin nombre)'}</div>
-        <div class="meta">${p.documento||''}${p.documento?' · ':''}${p.edad?p.edad+' años':''}</div>
+      <div class="swipe-wrap" data-open="0">
+        <div class="swipe-action" data-action="delete-patient" data-id="${p.id}">Borrar</div>
+        <div class="swipe-content">
+          <div class="patient-item${p.id===currentPatientId?' active':''}" data-id="${p.id}">
+            <div class="nm">${p.nombre||'(sin nombre)'}</div>
+            <div class="meta">${p.documento||''}${p.documento?' · ':''}${p.edad?p.edad+' años':''}</div>
+          </div>
+        </div>
       </div>`).join('') || '<div style="padding:16px;font-size:12.5px;color:var(--gray-2);">Sin pacientes aún.</div>';
+    box.querySelectorAll('.swipe-wrap').forEach(attachSwipeToDelete);
     box.querySelectorAll('.patient-item').forEach(it=> it.onclick = ()=> openPatient(it.dataset.id));
+    box.querySelectorAll('[data-action="delete-patient"]').forEach(btn=>{
+      btn.onclick = async ()=>{
+        const p = patients.find(x=>x.id===btn.dataset.id);
+        if(!confirm('¿Borrar a '+(p?p.nombre:'este paciente')+'? Esto borra también todos sus estudios guardados. No se puede deshacer.')) return;
+        try{
+          await PatientService.remove(btn.dataset.id);
+          if(currentPatientId===btn.dataset.id){ currentPatientId=null; renderWelcome(); }
+          patients = await PatientService.list();
+          renderPatientList();
+        }catch(e){
+          console.error(e);
+          alert('No se pudo borrar el paciente.\n\n'+e.message);
+        }
+      };
+    });
   }
 
   function renderWelcome(){
@@ -1392,11 +1485,29 @@ const App = (()=>{
     document.getElementById('btnEditPatient').onclick = ()=> editPatientFlow(patient);
     const hist = document.getElementById('studyHistory');
     hist.innerHTML = studies.length ? studies.map(s=>`
-      <div class="study-row" data-id="${s.id}">
-        <div><div class="d">Ecocardiograma Doppler Color</div><div class="t">${s.fecha?formatDate(s.fecha):new Date(s.savedAt).toLocaleDateString('es-AR')}</div></div>
-        <div style="font-size:12px;color:var(--gray-2);">FEVI ${s.vi_fevi||'—'}%</div>
+      <div class="swipe-wrap" data-open="0">
+        <div class="swipe-action" data-action="delete-study" data-id="${s.id}">Borrar</div>
+        <div class="swipe-content">
+          <div class="study-row" data-id="${s.id}">
+            <div><div class="d">Ecocardiograma Doppler Color</div><div class="t">${s.fecha?formatDate(s.fecha):new Date(s.savedAt).toLocaleDateString('es-AR')}</div></div>
+            <div style="font-size:12px;color:var(--gray-2);">FEVI ${s.vi_fevi||'—'}%</div>
+          </div>
+        </div>
       </div>`).join('') : '<p style="font-size:13px;color:var(--gray-2);">Aún no hay estudios registrados.</p>';
+    hist.querySelectorAll('.swipe-wrap').forEach(attachSwipeToDelete);
     hist.querySelectorAll('.study-row').forEach(r=> r.onclick = ()=> openStudyEditor(id, r.dataset.id));
+    hist.querySelectorAll('[data-action="delete-study"]').forEach(btn=>{
+      btn.onclick = async ()=>{
+        if(!confirm('¿Borrar este estudio? No se puede deshacer.')) return;
+        try{
+          await StudyService.remove(btn.dataset.id);
+          openPatient(id);
+        }catch(e){
+          console.error(e);
+          alert('No se pudo borrar el estudio.\n\n'+e.message);
+        }
+      };
+    });
   }
 
   function formatDate(iso){ if(!iso) return ''; const [y,m,d]=iso.split('-'); return d+'/'+m+'/'+y; }
